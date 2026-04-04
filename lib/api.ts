@@ -1,6 +1,4 @@
-const API_BASE = (
-  process.env.NEXT_PUBLIC_API_URL || process.env.NEXT_PUBLIC_API_BASE_URL || "http://localhost:8000"
-).replace(/\/$/, "");
+const API_BASE = (process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000").replace(/\/$/, "");
 const SESSION_EXPIRED_MESSAGE = "Session expired. Please login again.";
 let csrfInitPromise: Promise<void> | null = null;
 let csrfInitializedAt = 0;
@@ -500,40 +498,74 @@ export type ConversationMessage = {
 };
 
 export async function login(email: string, password: string) {
+  // Sanctum requires csrf-cookie to be fetched immediately before login for cookie-based auth.
   await initCsrf(true);
 
-  let xsrfToken: string;
-  try {
-    xsrfToken = getXsrfToken();
-  } catch {
-    throw new Error("CSRF token missing - unable to login");
-  }
-
-  if (!xsrfToken) {
-    throw new Error("CSRF token empty - cannot proceed with login");
-  }
-
-  const res = await fetch(`${API_BASE}/login`, {
-    method: "POST",
-    credentials: "include",
-    headers: {
+  const buildLoginHeaders = () => {
+    const headers: Record<string, string> = {
       "Content-Type": "application/json",
       Accept: "application/json",
-      "X-XSRF-TOKEN": xsrfToken,
-    },
-    body: JSON.stringify({ email, password }),
-  });
+    };
 
-  if (!res.ok) {
-    const text = await res.text();
-    throw new Error(text);
+    try {
+      headers["X-XSRF-TOKEN"] = getXsrfToken();
+    } catch {
+      // If unavailable, backend response handling below will guide retry/failure.
+    }
+
+    return headers;
+  };
+
+  const executeLogin = async () => {
+    try {
+      return await fetch(`${API_BASE}/login`, {
+        method: "POST",
+        credentials: "include",
+        headers: buildLoginHeaders(),
+        body: JSON.stringify({ email, password }),
+      });
+    } catch {
+      throw new ApiError("Network error. Please check your connection and try again.", 0);
+    }
+  };
+
+  let res = await executeLogin();
+
+  if (res.status === 419) {
+    // Token may be stale/rotated. Re-fetch csrf-cookie and retry exactly once.
+    await initCsrf(true);
+    res = await executeLogin();
   }
 
-  const response = await res.json();
+  const contentType = res.headers.get("content-type") || "";
+  const body = contentType.includes("application/json") ? await res.json() : null;
+
+  if (!res.ok) {
+    const backendMessage =
+      body && typeof body === "object" && "message" in body && typeof body.message === "string"
+        ? body.message
+        : "Login failed. Please try again.";
+
+    if (res.status === 419 || /csrf/i.test(backendMessage)) {
+      throw new ApiError("CSRF token missing or expired. Please refresh and try again.", res.status, body);
+    }
+
+    if (res.status === 401 || res.status === 422) {
+      throw new ApiError("Invalid credentials", res.status, body);
+    }
+
+    throw new ApiError(backendMessage, res.status, body);
+  }
+
+  const response = body as { user: AuthUser };
 
   // Verify session is established
   await fetch(`${API_BASE}/api/me`, {
+    method: "GET",
     credentials: "include",
+    headers: {
+      Accept: "application/json",
+    },
   }).catch(() => {
     // Non-blocking verification call; auth state is still resolved by /api/me in app context.
   });
